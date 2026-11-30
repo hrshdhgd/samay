@@ -438,6 +438,8 @@ def render_answer(answer, view: str = "compact", birth_known: bool = True, ai_fo
         return prompts.NEED_BIRTH_FOR_FUTURE
     if answer.topic == "chart:ashtakavarga" and not birth_known:
         return prompts.NEED_BIRTH_FOR_CHART
+    if answer.topic == "chart:jataka" and not birth_known:
+        return prompts.NEED_BIRTH_FOR_JATAKA
     if answer.topic == "chart:moon" and not birth_known:
         return prompts.NEED_BIRTH_FOR_MOON
     if answer.topic == "chart:conjunctions" and not birth_known:
@@ -481,6 +483,13 @@ def render_answer(answer, view: str = "compact", birth_known: bool = True, ai_fo
         blocks.append(prompts.MINOR_NOTE)
     if answer.topic == "future:overview":
         blocks.append(prompts.FUTURE_TITLE.format(Your=who.Your))
+    if answer.topic == "chart:jataka":
+        blocks.append(render_jataka_summary(answer, who))
+        if full:
+            blocks.append(render_lagna(answer, who))
+            blocks.append(render_moon(answer.moon, full=False, who=who))
+        blocks.append(DISCLAIMER)
+        return "\n\n".join(blocks)
     if answer.topic == "chart:malefic":
         blocks.append(render_malefic(answer, who, full))
         blocks.append(DISCLAIMER)
@@ -874,6 +883,54 @@ def render_strength(answer, who=SELF, full: bool = False) -> str:
         + (f" ({rules.edition}, pp. {rules.pages})" if full else "")
         + " · checked"
     )
+    return "\n\n".join(blocks)
+
+
+def render_jataka_summary(answer, who=SELF) -> str:
+    """Whom and when, the rising, Moon and Sun signs, the running chapter and up to three checked yogas, in a short message.
+    The same facts as the chart:lagna and chart:moon answers; the long version is the Jataka PDF."""
+    v, m = answer.jataka, answer.moon
+    lines = [
+        prompts.JATAKA_TITLE.format(Your=who.Your),
+        prompts.JATAKA_BORN.format(when=f"{v.local.day} {v.local:%b %Y}, {clock12(v.local)}", place=v.place),
+        "",
+        prompts.JATAKA_LAGNA.format(sign=f"{SIGNS[v.lagna_sign]} ({RASHIS[v.lagna_sign]})"),
+    ]
+    if m is not None:
+        lines.append(
+            prompts.JATAKA_MOON.format(
+                sign=f"{SIGNS[m.sign]} ({RASHIS[m.sign]})",
+                nakshatra=NAKSHATRAS[m.nakshatra_index],
+                pada=m.pada,
+            )
+        )
+    lines.append(prompts.JATAKA_SUN.format(sign=f"{SIGNS[v.sun_sign]} ({RASHIS[v.sun_sign]})"))
+    if v.dasha:
+        lord, end, sub, sub_end = v.dasha
+        lines.append(
+            prompts.JATAKA_DASHA.format(
+                lord=lord.title(), end=f"{end:%b %Y}", sub=sub.title(), sub_end=f"{sub_end:%b %Y}"
+            )
+        )
+    blocks = ["\n".join(lines)]
+    if v.yogas:
+        yoga_lines = [prompts.JATAKA_YOGAS]
+        for kind, name, text, _ in v.yogas:
+            effect = (
+                f"A person born under it {text}" if kind == "nabhasa" else f"{text[0].upper()}{text[1:]}."
+            )
+            yoga_lines.append(f"• {name}: {effect}")
+        blocks.append("\n".join(yoga_lines))
+        groups: dict[str, list[str]] = {}
+        for _, _, _, ref in v.yogas:
+            book, _, number = ref.rpartition(" ")
+            groups.setdefault(book, []).append(number)
+        blocks.append(
+            "Source: "
+            + "; ".join(f"{book} {', '.join(nums)}" for book, nums in groups.items())
+            + " · checked"
+        )
+    blocks.append(prompts.JATAKA_ASK_MORE if not who.is_self else prompts.JATAKA_ASK_MORE_SELF)
     return "\n\n".join(blocks)
 
 

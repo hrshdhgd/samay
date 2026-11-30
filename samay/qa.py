@@ -58,7 +58,7 @@ from .engine import entries as entry_store
 from .engine.entries import Entry
 from .engine.ephemeris import GRAHAS
 from .engine.geo import Place
-from .engine.vedic import DASHA_YEARS, RASHIS, SIGNS, house_from, sign_index
+from .engine.vedic import DASHA_YEARS, NAKSHATRAS, RASHIS, SIGNS, house_from, sign_index
 from .models import DayReport, OutlookReport, ResolvedBirth
 from .subject import SELF, Subject
 
@@ -163,6 +163,82 @@ MOON_WORDS = (
     "personality",
     "character",
     "temperament",
+)
+# Offline fallback for "give me the full info on ASH": a request for the whole chart, never for one topic. It applies only
+# when every word of the message is a request word, a person word or a known name, so a specific question ("tell me
+# about my career", "everything about Ekadashi") is never taken for it.
+JATAKA_PERSON_WORDS = ("me", "my", "mine", "i", "myself")
+JATAKA_FULL_WORDS = (
+    "full",
+    "info",
+    "information",
+    "reading",
+    "report",
+    "everything",
+    "overview",
+    "summary",
+    "summarise",
+    "summarize",
+    "horoscope",
+    "kundali",
+    "kundli",
+    "jataka",
+    "jatakam",
+    "janampatri",
+    "complete",
+    "details",
+)
+JATAKA_CHART_WORDS = ("chart", "janam", "janma", "patri", "birth")
+JATAKA_VERBS = ("tell", "give", "show", "explain", "describe", "share", "send", "get")
+JATAKA_FILLER = frozenset(
+    [
+        "a",
+        "an",
+        "the",
+        "of",
+        "on",
+        "for",
+        "about",
+        "to",
+        "is",
+        "are",
+        "in",
+        "at",
+        "what",
+        "does",
+        "do",
+        "say",
+        "says",
+        "all",
+        "please",
+        "can",
+        "could",
+        "would",
+        "you",
+        "and",
+        "s",
+        "whole",
+        "entire",
+        "total",
+        "full",
+        "complete",
+        "me",
+        "my",
+        "mine",
+        "i",
+        "myself",
+        "it",
+        "its",
+        "this",
+        "that",
+        "her",
+        "his",
+        "their",
+        "with",
+        "from",
+        "janma",
+        "janam",
+    ]
 )
 # Topics computed from the chart rather than answered from entries: no entry is expected, so no miss is recorded.
 COMPUTED_PREFIXES = ("future:", "chart:")
@@ -280,6 +356,7 @@ TOPICS = frozenset(
         "chart:afterlife",
         "chart:birth",
         "chart:birth_parents",
+        "chart:jataka",
     ]
 )
 _WORD = re.compile(r"[a-z]+")
@@ -342,6 +419,21 @@ class MoonView:
     aspects: moon_aspects.MoonAspects | None = None  # Brihat Jataka XIX, once its rules are checked
     aspects_checked: bool = False
     aspect_texts: tuple = ()  # (aspect rule, degree rule, rising-sign note)
+
+
+@dataclass(frozen=True)
+class JatakaView:
+    """The short overview of a whole chart (chart:jataka): who and when, the signs, the running chapter and a few
+    checked yogas. The long version is the Jataka PDF."""
+
+    local: datetime  # the birth as entered
+    place: str
+    sun_sign: int
+    lagna_sign: int
+    dasha: tuple[str, datetime, str, datetime] | None  # (chapter lord, ends, sub-chapter lord, ends)
+    yogas: tuple[
+        tuple[str, str, str, str], ...
+    ] = ()  # (kind, name, text, "Brihat Jataka 12.18"), at most three
 
 
 @dataclass(frozen=True)
@@ -422,6 +514,7 @@ class Answer:
     lordship: tuple[
         lordship.Verdict, ...
     ] = ()  # Phaladeepika 20: the dasha through the houses its lord rules
+    jataka: JatakaView | None = None  # chart:jataka
 
 
 _MONTHS = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
@@ -439,9 +532,38 @@ def describes_birth(text: str) -> bool:
     return bool(_BIRTH_DATE.search(text) and _BIRTH_WORDS.search(text))
 
 
-def sort_question(text: str) -> str | None:
+def _asks_for_whole_chart(words: list[str], names: frozenset[str]) -> bool:
+    """True for "give me the full info on ASH", "my chart", "what does ASH's chart say", "all about me", "overview of
+    ASH". It needs someone to be about (a known name, my, I, or "me" that is not just the object of "tell me"), a request
+    for the whole of it, and no other word at all."""
+    named = bool(names & set(words))
+    me = any(
+        w in ("my", "mine", "myself", "i") or (w == "me" and (i == 0 or words[i - 1] not in JATAKA_VERBS))
+        for i, w in enumerate(words)
+    )
+    if not (named or me):
+        return False
+    text = " ".join(words)
+    full = any(w in JATAKA_FULL_WORDS for w in words)
+    if "horoscope" in words and not (named or {"full", "complete", "whole", "entire"} & set(words)):
+        full = any(
+            w in JATAKA_FULL_WORDS and w != "horoscope" for w in words
+        )  # "tell me my horoscope" is the future
+    chart = "chart" in words or "patri" in words
+    about = (
+        "about" in words and any(w in JATAKA_VERBS for w in words) and (named or me)
+    ) or "all about" in text
+    if not (full or chart or about):
+        return False
+    known = set(JATAKA_FULL_WORDS) | set(JATAKA_VERBS) | JATAKA_FILLER | names
+    if chart:
+        known |= set(JATAKA_CHART_WORDS)  # "birth chart", "janam patri"
+    return all(w in known for w in words)
+
+
+def sort_question(text: str, names: frozenset[str] = frozenset()) -> str | None:
     """Rule-based sorter: a planet name (English or Sanskrit) and whether the question is about a
-    dasha. Returns a key from TOPICS, or None."""
+    dasha. Returns a key from TOPICS, or None. `names` are the first names (casefolded) of the people we know."""
     words = _WORD.findall(text.casefold())
     if any(w in KALAPURUSHA_WORDS for w in words) or "cosmic person" in text.casefold():
         return "concept:kalapurusha"
@@ -529,6 +651,8 @@ def sort_question(text: str) -> str | None:
         and not about_dasha
     ):
         return f"future:{day or 'today'}"  # "how will my day be" is today
+    if not planets and not area and not about_dasha and _asks_for_whole_chart(words, names):
+        return "chart:jataka"  # every word is a request word or a name, so no specific topic is being asked about
     if not planets and any(w in FUTURE_WORDS for w in words):
         return "future:overview"
     if area and not planets and not about_dasha:
@@ -573,6 +697,7 @@ TOPIC_HELP = {
     "chart:health": "which diseases or troubles the chart points to, by the planets in the 6th, 8th and 12th houses and the lord of the 6th (an old text's list, not medical advice)",
     "chart:yogas": "the person's yogas: the named planetary combinations in their chart (Nabhasa, raja, Mahapurusha, Lakshmi and the rest)",
     "chart:conjunctions": "which planets sit together in one sign in the person's chart and what the texts say of each pair (yogas, planetary combinations)",
+    "chart:jataka": "the person's WHOLE chart in one go, with no particular subject: 'give me the full info on Maya', 'tell me everything about my chart', 'full reading', 'overview', 'my janma kundali / horoscope / jataka', 'what does Arjun's chart say'",
     "chart:ashtakavarga": "the person's ashtakavarga: how many benefic points each sign has in their chart and which signs are strong",
     "future:overview": "the person's future, luck or what to expect in general, with no particular period named",
     "future:today": "the person's own day today: how their day will be, what today looks like or holds for them",
@@ -623,7 +748,7 @@ def _parse_route(reply: str | None, names: set[str]) -> Route | None:
     if key in TOPICS:
         return Route(key, person)
     if key == "none":
-        return Route(None)
+        return Route(None, person)
     return None
 
 
@@ -645,6 +770,7 @@ async def route_with_model(
         f"Previous topic: {previous or 'none'}\n\nMessage: {text[:MAX_QUESTION_CHARS]}\nAnswer:"
     )
     names = {n for n, _ in people}
+    first_names = first_names_of(names)
     reply = await narrate.complete(MODEL_SYSTEM, prompt, client)
     route = _parse_route(reply, names)
     if route is None and reply and narrate.AI_MODEL != narrate.OLLAMA_MODEL:
@@ -654,14 +780,19 @@ async def route_with_model(
             await narrate.complete(MODEL_SYSTEM, prompt, client, model=narrate.AI_MODEL),
             names,
         )
-    return route if route is not None else rule_route(text)
+    return route if route is not None else rule_route(text, first_names)
 
 
-def rule_route(text: str) -> Route:
+def first_names_of(names) -> frozenset[str]:
+    """The casefolded first word of each name: how a person is named in a message."""
+    return frozenset(n.split()[0].casefold() for n in names if n.split())
+
+
+def rule_route(text: str, names: frozenset[str] = frozenset()) -> Route:
     """The plain-rule route, used when the model is off, silent or unusable."""
     if describes_birth(text):
         return Route(None, None, True)
-    return Route(sort_question(text))
+    return Route(sort_question(text, names))
 
 
 async def sort_with_model(text: str, client=None, previous: str | None = None) -> str | None:
@@ -809,6 +940,83 @@ def _moon_view(birth: ResolvedBirth | None) -> MoonView | None:
         asp_rules.servable,
         (asp_rules.aspect_text, asp_rules.degree_text, asp_rules.degree_rising),
     )
+
+
+JATAKA_YOGAS_SHOWN = 3
+
+
+def _jataka_yogas(birth: ResolvedBirth, subject: Subject) -> tuple[tuple[str, str, str, str], ...]:
+    """Up to three named yogas whose rules have been checked (Phaladeepika 6, then Brihat Jataka 12). None for a child."""
+    if subject.minor:
+        return ()
+    view = _yogas_view(birth)
+    found = []
+    if view.chapter6_checked:
+        found += [
+            ("pd6", f.name, f.text, f"Phaladeepika {f.verse}")
+            for f in view.chapter6
+            if f.key != "mahapurusha_count"
+            and not f.text.startswith("the same")  # a tally, a cross-reference
+        ]
+    if view.nabhasa.checked:
+        found += [("nabhasa", y.name, y.text, f"Brihat Jataka {y.verse}") for y in view.nabhasa.yogas]
+    return tuple(found[:JATAKA_YOGAS_SHOWN])
+
+
+def _jataka_answer(birth, now, entries_dir, question, subject, tz, home) -> Answer:
+    """The overview of a whole chart, from the chart:lagna and chart:moon answers, the running dasha and the checked yogas."""
+    if birth is None:
+        return Answer("chart:jataka", (), (), who=subject)
+    lagna = answer_topic("chart:lagna", birth, now, entries_dir, question, subject, tz, home)
+    chart = service.natal_report(birth).chart
+    running = service.today_report(birth, now).current_dasha
+    view = JatakaView(
+        birth.local,
+        birth.place.label,
+        sign_index(chart.planets["sun"].longitude),
+        sign_index(chart.ascendant),
+        (running[0].lord, running[0].end, running[1].lord, running[1].end) if running else None,
+        _jataka_yogas(birth, subject),
+    )
+    return Answer(
+        "chart:jataka",
+        (),
+        (),
+        lagna=lagna.lagna,
+        lagna_checked=lagna.lagna_checked,
+        moon=_moon_view(birth),
+        who=subject,
+        jataka=view,
+    )
+
+
+def jataka_facts(answer: Answer) -> list[str]:
+    """The overview as sentences for the AI: positions and the running chapter, the checked yogas with their source."""
+    v, who = answer.jataka, answer.who
+    out = [
+        f"{who.Your} birth: {v.local:%d %b %Y}, {v.local:%H:%M}, {v.place}.",
+        (
+            f"{who.Your} rising sign (lagna) is {SIGNS[v.lagna_sign]} ({RASHIS[v.lagna_sign]}) and {who.your} Sun sign is "
+            f"{SIGNS[v.sun_sign]} ({RASHIS[v.sun_sign]})."
+        ),
+    ]
+    if answer.moon is not None:
+        m = answer.moon
+        out.append(
+            f"{who.Your} Moon is in {SIGNS[m.sign]} ({RASHIS[m.sign]}), in the birth nakshatra "
+            f"{NAKSHATRAS[m.nakshatra_index]}, pada {m.pada}."
+        )
+    if v.dasha:
+        out.append(
+            f"{who.you_are[0].upper()}{who.you_are[1:]} in the {v.dasha[0].title()} chapter (dasha) until {v.dasha[1]:%b %Y}, "
+            f"and in its {v.dasha[2].title()} sub-chapter until {v.dasha[3]:%b %Y}."
+        )
+    out += [
+        f"{ref}, {name} yoga: "
+        + (f"a person born under it {text}" if kind == "nabhasa" else f"{text[0].upper()}{text[1:]}.")
+        for kind, name, text, ref in v.yogas
+    ]
+    return out
 
 
 SENSITIVE_TOPICS = frozenset(
@@ -1031,6 +1239,8 @@ def answer_topic(
             timing_checked=house_timing.load_rules().servable,
             who=subject,
         )
+    if topic == "chart:jataka":
+        return _jataka_answer(birth, now, entries_dir, question, subject, tz, home)
     if topic == "chart:signs":
         sr, mn = planets_in_signs.load_rules(), moon_nature.load_rules()
         found = (
@@ -1429,6 +1639,8 @@ def _ai_prompt(question: str, answer: Answer, history=(), source_answer: str | N
         ]
     if answer.women:
         verified += [f"Phaladeepika {p.verse} ({p.detail}): {p.text}." for p in answer.women]
+    if answer.jataka is not None:
+        verified += jataka_facts(answer)
     if answer.yogas is not None:
         verified += yoga_facts(answer.yogas, answer.who)
     if answer.moon is not None and answer.moon.aspects is not None:

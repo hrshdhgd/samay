@@ -41,8 +41,8 @@ from .. import narrate, narrative, panchang_qa, qa, service
 from ..engine import geo
 from ..engine.errors import SamayError, TooManyPeople
 from ..models import BirthInput, NeedsDisambiguation, ResolvedBirth
+from ..render import jataka, jataka_pdf, prompts
 from ..render import panchang as panchang_words
-from ..render import prompts
 from ..render.chart_image import STYLES, render_chart_png
 from ..render.text import (
     render_ai,
@@ -470,6 +470,7 @@ def answer_markup(
             or answer.death_bj is not None
             or answer.birth_bj is not None
             or answer.longevity is not None
+            or answer.jataka is not None
         ):
             row.append(
                 InlineKeyboardButton(
@@ -554,6 +555,35 @@ async def _answer_panchang(update: Update, ctx, chat_id: int, question: str) -> 
     return True
 
 
+def _names_person(question: str, route: qa.Route, people: list[Person], subject: Subject) -> bool:
+    """True when the message itself names the person it is about (the router said so, or their first name is in it)."""
+    if route.person not in (None, "me"):
+        return True
+    named = narrative.match_person(question, people)
+    return named is not None and named.name == subject.name
+
+
+async def _send_jataka(
+    update: Update, answer: qa.Answer, birth: ResolvedBirth | None, tz: str | None
+) -> None:
+    """The full horoscope as a PDF under the overview of a whole chart. It is facts and checked readings only, so it is the
+    same with the model on or off."""
+    if answer.topic != "chart:jataka" or birth is None:
+        return
+    async with typing(update, ChatAction.UPLOAD_DOCUMENT):
+        pdf = await asyncio.to_thread(_jataka_pdf, birth, answer.who, tz)
+    name = answer.who.name
+    await update.effective_message.reply_document(
+        document=pdf,
+        filename=f"jataka-{''.join(c for c in (name or 'me').casefold() if c.isalnum()) or 'me'}.pdf",
+        caption=prompts.JATAKA_PDF_CAPTION.format(name=name) if name else prompts.JATAKA_PDF_CAPTION_SELF,
+    )
+
+
+def _jataka_pdf(birth: ResolvedBirth, who: Subject, tz: str | None) -> bytes:
+    return jataka_pdf.render_pdf(jataka.build(birth, who, _now(), tz))
+
+
 async def _answer_question(
     update: Update, ctx, chat_id: int, question: str, allow_intake: bool = True
 ) -> None:
@@ -579,7 +609,10 @@ async def _answer_question(
             )
     else:
         named = narrative.match_person(question, people)
-        route = replace(qa.rule_route(question), person=named.name if named else None)
+        route = replace(
+            qa.rule_route(question, qa.first_names_of(p.name for p in people)),
+            person=named.name if named else None,
+        )
     if route.add and allow_intake:
         await _start_intake(update, ctx, chat_id, question)
         return
@@ -628,9 +661,22 @@ async def _answer_question(
         return
     home = await _home_place(ctx, chat_id)
     tz = home.tz if home is not None else None
+    if ai and route.topic is None and not subject.is_self and _names_person(question, route, people, subject):
+        # The model has nothing checked to go on: say what can be asked instead of letting it improvise.
+        await _say(
+            update,
+            prompts.PERSON_NO_TOPIC.format(name=subject.name, ask_more=prompts.JATAKA_ASK_MORE),
+            MENU,
+        )
+        return
     answer = await asyncio.to_thread(
         qa.answer_topic, route.topic, birth, _now(), None, question, subject, tz, home
     )
+    if answer.topic == "chart:jataka" and birth is not None:
+        await _say(update, prompts.JATAKA_PREPARING, MENU)
+        async with typing(update, ChatAction.UPLOAD_PHOTO):
+            picture = await asyncio.to_thread(render_chart_png, service.natal_report(birth), "south", False)
+        await update.effective_message.reply_photo(photo=picture)
     if answer.topic is not None and not answer.topic.startswith(qa.COMPUTED_PREFIXES) and not answer.entries:
         await asyncio.to_thread(_store(ctx).record_miss, answer.topic)
     sourced = render_answer(answer, birth_known=birth is not None, ai_follows=ai)
@@ -664,8 +710,10 @@ async def _answer_question(
         else:
             text = sourced + "\n\n" + prompts.AI_UNAVAILABLE
         await _say(update, text, answer_markup(answer, pid=pid))
+        await _send_jataka(update, answer, birth, tz)
         return
     await _say(update, sourced, answer_markup(answer, pid=pid))
+    await _send_jataka(update, answer, birth, tz)
 
 
 async def _sensitive_button(update: Update, ctx, chat_id: int, choice: str) -> None:

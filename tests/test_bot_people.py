@@ -724,3 +724,106 @@ async def test_a_past_life_question_gets_its_own_warning_first_and_a_child_the_s
     assert [c.args[0] for c in msg.reply_text.await_args_list] == [
         prompts.SENS_WARN_CHILD.format(name="Maya")
     ]
+
+
+# --- "give me the full info on ASH": the whole chart, with the picture and the Jataka PDF -----------------------------
+def _with_document(update_and_msg):
+    update, msg = update_and_msg
+    msg.reply_document = AsyncMock()
+    return update, msg
+
+
+def _add_ash(store):
+    store.save_user(ME, BirthInput("1990-08-15", "14:30", "Pune"))
+    store.save_person(ME, "ASH", "friend", BirthInput("1990-08-15", "14:30", "Pune"))
+
+
+@needs_kernel
+async def test_full_info_on_a_person_sends_the_picture_the_overview_and_the_pdf_with_the_model_off(
+    ctx, store, clock
+):
+    _add_ash(store)
+    update, msg = _with_document(message(ME, "Give me the full info on ASH"))
+    await bot.on_text(update, ctx)
+    sent = texts(msg)
+    assert prompts.JATAKA_PREPARING in sent[0]
+    assert not any("I do not have any checked information" in t for t in sent)
+    overview = sent[-1]
+    assert overview.startswith("👤 ASH (friend)") and "ASH's chart at a glance" in overview
+    assert (
+        "Rising sign (lagna): Scorpio" in overview
+        and "Moon sign: Taurus" in overview
+        and "Rohini" in overview
+    )
+    msg.reply_photo.assert_awaited_once()
+    assert msg.reply_photo.await_args.kwargs["photo"][:4] == b"\x89PNG"
+    msg.reply_document.assert_awaited_once()
+    doc = msg.reply_document.await_args.kwargs
+    assert doc["document"][:5] == b"%PDF-" and doc["filename"] == "jataka-ash.pdf" and "ASH" in doc["caption"]
+    assert len(doc["document"]) < 50 * 1024 * 1024
+
+
+@needs_kernel
+async def test_full_info_with_the_model_on_is_reworded_but_the_pdf_is_the_same_sourced_document(
+    ctx, store, ai, clock
+):
+    _add_ash(store)
+    ai["route"] = "chart:jataka | ASH"
+    update, msg = _with_document(message(ME, "Give me the full info on ASH"))
+    await bot.on_text(update, ctx)
+    sent = texts(msg)
+    assert any("A thoughtful reading." in t and t.startswith("👤 ASH (friend)") for t in sent)
+    assert not any("I do not have any checked information" in t for t in sent)
+    system_prompts = [c for c in ai["calls"] if c["system"] == qa.AI_SYSTEM]
+    assert system_prompts and "rising sign (lagna) is Scorpio" in system_prompts[-1]["prompt"]
+    msg.reply_photo.assert_awaited_once()
+    assert msg.reply_document.await_args.kwargs["document"][:5] == b"%PDF-"
+
+
+@needs_kernel
+async def test_the_calls_come_in_order_picture_then_overview_then_pdf(ctx, store, clock):
+    _add_ash(store)
+    update, msg = _with_document(message(ME, "tell me everything about ASH"))
+    order = []
+    msg.reply_photo = AsyncMock(side_effect=lambda **k: order.append("photo"))
+    msg.reply_text = AsyncMock(side_effect=lambda t, **k: order.append("text:" + t.splitlines()[0]))
+    msg.reply_document = AsyncMock(side_effect=lambda **k: order.append("document"))
+    await bot.on_text(update, ctx)
+    assert order[0].startswith("text:Preparing") and order[1:] == [
+        "photo",
+        "text:👤 ASH (friend)",
+        "document",
+    ]
+
+
+@needs_kernel
+async def test_my_chart_without_a_person_is_the_users_own_overview(ctx, store, clock):
+    store.save_user(ME, BirthInput("1990-08-15", "14:30", "Pune"))
+    update, msg = _with_document(message(ME, "my chart"))
+    await bot.on_text(update, ctx)
+    assert "Your chart at a glance" in texts(msg)[-1]
+    assert msg.reply_document.await_args.kwargs["caption"] == prompts.JATAKA_PDF_CAPTION_SELF
+
+
+@needs_kernel
+async def test_a_message_about_a_named_person_with_no_topic_gets_the_help_message_not_an_empty_model_call(
+    ctx, store, ai, clock
+):
+    _add_ash(store)
+    ai["route"] = "none | ASH"
+    update, msg = message(ME, "hmm ASH")
+    await bot.on_text(update, ctx)
+    assert texts(msg) == [prompts.PERSON_NO_TOPIC.format(name="ASH", ask_more=prompts.JATAKA_ASK_MORE)]
+    assert [
+        c for c in ai["calls"] if c["system"] != qa.MODEL_SYSTEM
+    ] == []  # the model was never asked to answer
+
+
+@needs_kernel
+async def test_specific_questions_about_a_person_still_reach_their_topics(ctx, store, clock):
+    _add_ash(store)
+    update, msg = _with_document(message(ME, "tell me about ASH's career"))
+    await bot.on_text(update, ctx)
+    assert "On work and career" in texts(msg)[0]
+    msg.reply_document.assert_not_awaited()
+    msg.reply_photo.assert_not_awaited()
