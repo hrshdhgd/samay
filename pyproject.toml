@@ -7,7 +7,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "skyfield>=1.49",
     "python-telegram-bot[job-queue]>=22.8,<23",
-    "pyyaml>=6",
+    "pyyaml>=6.0.4",
     "tzdata",
     "httpx",
     "click>=8.1",
