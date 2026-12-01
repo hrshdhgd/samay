@@ -12,7 +12,7 @@ dependencies = [
     "httpx",
     "click>=8.1",
     "rapidfuzz>=3.14.6",
-    "indic-transliteration>=2.3.82",
+    "indic-transliteration>=2.3.83",
     "pillow>=13.0.0",
     "cryptography>=50.0.2",
 ]
