@@ -69,7 +69,9 @@ def clock(monkeypatch):
 
 
 def message(chat, text):
-    msg = SimpleNamespace(text=text, reply_text=AsyncMock(), reply_photo=AsyncMock())
+    msg = SimpleNamespace(
+        text=text, reply_text=AsyncMock(), reply_photo=AsyncMock(), reply_document=AsyncMock()
+    )
     return (
         SimpleNamespace(
             update_id=next(_ids),
@@ -82,7 +84,9 @@ def message(chat, text):
 
 
 def tap(chat, data):
-    msg = SimpleNamespace(text=None, reply_text=AsyncMock(), reply_photo=AsyncMock())
+    msg = SimpleNamespace(
+        text=None, reply_text=AsyncMock(), reply_photo=AsyncMock(), reply_document=AsyncMock()
+    )
     query = SimpleNamespace(
         data=data,
         answer=AsyncMock(),
@@ -827,3 +831,27 @@ async def test_specific_questions_about_a_person_still_reach_their_topics(ctx, s
     assert "On work and career" in texts(msg)[0]
     msg.reply_document.assert_not_awaited()
     msg.reply_photo.assert_not_awaited()
+
+
+@needs_kernel
+@pytest.mark.parametrize(
+    "model_says", ["future:overview", "future:overview | me", "none", "chart:jataka | me"]
+)
+async def test_a_saved_persons_name_wins_when_the_model_forgets_the_person(ctx, store, ai, clock, model_says):
+    """Regression: "Give me ASH's horoscope" answered with the user's own horoscope."""
+    store.save_user(ME, BirthInput("1990-08-15", "14:30", "Pune"))
+    store.save_person(ME, "Ash", "son", BirthInput("2015-03-14", "06:30", "Pune"))
+    ai["route"] = model_says
+    update, msg = message(ME, "Give me ASH's horoscope")
+    await bot.on_text(update, ctx)
+    assert texts(msg)[0].startswith("👤 Ash (son)") or any("Ash" in t for t in texts(msg)[:2])
+
+
+@needs_kernel
+async def test_my_own_chart_still_means_the_user_even_when_a_name_is_mentioned(ctx, store, ai, clock):
+    store.save_user(ME, BirthInput("1990-08-15", "14:30", "Pune"))
+    store.save_person(ME, "Ash", "son", BirthInput("2015-03-14", "06:30", "Pune"))
+    ai["route"] = "chart:jataka | me"
+    update, msg = message(ME, "give me my chart, not Ash's")
+    await bot.on_text(update, ctx)
+    assert not texts(msg)[0].startswith("👤 Ash")

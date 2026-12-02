@@ -12,6 +12,7 @@ import contextvars
 import functools
 import logging
 import os
+import re
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -584,6 +585,22 @@ def _jataka_pdf(birth: ResolvedBirth, who: Subject, tz: str | None) -> bytes:
     return jataka_pdf.render_pdf(jataka.build(birth, who, _now(), tz))
 
 
+def _trust_a_named_person(route: qa.Route, question: str, people: list[Person]) -> qa.Route:
+    """The model sometimes leaves the person out (or says "me") for "Give me ASH's horoscope", which would answer
+    about the user. A saved person's first name written in the question wins, unless the model already chose another
+    person or the user says "my"; a whole-chart request for them then goes to the full horoscope, not the future."""
+    named = narrative.match_person(question, people)
+    if named is None or route.person not in (None, "me"):
+        return route
+    words = set(re.findall(r"[^\W\d_]+", question.casefold()))
+    if route.person == "me" and {"my", "mine", "myself"} & words:
+        return route
+    topic = route.topic
+    if topic in (None, "future:overview"):
+        topic = qa.sort_question(question, qa.first_names_of(p.name for p in people)) or topic
+    return replace(route, topic=topic, person=named.name)
+
+
 async def _answer_question(
     update: Update, ctx, chat_id: int, question: str, allow_intake: bool = True
 ) -> None:
@@ -607,6 +624,7 @@ async def _answer_question(
                 people=[(p.name, p.relation) for p in people],
                 active=current.name if current else None,
             )
+        route = _trust_a_named_person(route, question, people)
     else:
         named = narrative.match_person(question, people)
         route = replace(
